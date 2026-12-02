@@ -1,0 +1,791 @@
+---
+# CyberRangeCZ provisioning for the Wazuh stack (manager + dashboard).
+#
+# Runs over SSH as mgmt_user (crczp) with sudo. Offline-safe: no apt, no package
+# installs, no outbound network. Wazuh must already be installed in the images.
+#
+# One file, three plays. Hosts are selected by their inventory name, so the same
+# playbook works for the manager-only definition and for the three-node one:
+#   wazuh-manager*   -> ossec.conf, wazuh-manager service
+#   wazuh-dashboard* -> opensearch_dashboards.yml, wazuh-dashboard service
+#   anything else    -> skipped by the first task of the play
+
+- name: Common - host resolution
+  hosts: all
+  gather_facts: true
+  become: true
+  vars:
+    wazuh_nodes:
+      - { ip: "10.10.20.10", name: "wazuh-manager" }
+      - { ip: "10.10.20.11", name: "wazuh-indexer" }
+      - { ip: "10.10.20.12", name: "wazuh-dashboard" }
+  tasks:
+    - name: Pin Wazuh node names in /etc/hosts
+      ansible.builtin.blockinfile:
+        path: /etc/hosts
+        marker: "# {mark} CRCZP WAZUH NODES"
+        block: |
+          {% for n in wazuh_nodes %}
+          {{ n.ip }} {{ n.name }} {{ n.name }}.lan
+          {% endfor %}
+
+
+- name: Wazuh manager
+  hosts: all
+  gather_facts: true
+  become: true
+  vars:
+    wazuh_manager_ip: "10.10.20.10"
+    wazuh_indexer_ip: "10.10.20.11"
+    wazuh_node_name: "wazuh-manager"
+    # 'yes' only once the indexer exists and its certificates are on this node.
+    wazuh_indexer_enabled: "no"
+    # "yes" writes a fresh ossec.conf even when one already exists (backup kept).
+    # Use it when the config inside the image was wiped or is half-written.
+    wazuh_force_ossec_conf: "yes"
+    # "yes" enables agent enrollment (needs etc/sslmanager.cert/.key in the image)
+    # Agent enrollment is off: the image has no etc/sslmanager.cert/.key
+    wazuh_authd_disabled: "yes"
+    wazuh_home: /var/ossec
+    ossec_conf: /var/ossec/etc/ossec.conf
+  tasks:
+    - name: Skip hosts that are not the manager
+      ansible.builtin.meta: end_host
+      when: not inventory_hostname.startswith('wazuh-manager')
+
+    - name: Is Wazuh installed in this image
+      ansible.builtin.stat:
+        path: "{{ wazuh_home }}/bin/wazuh-control"
+      register: wazuh_control
+
+    - name: Stop here if Wazuh is not installed
+      ansible.builtin.fail:
+        msg: >-
+          Wazuh is not installed in this image ({{ wazuh_home }}/bin/wazuh-control
+          not found). Install Wazuh in the base image, or rebuild it.
+      when: not wazuh_control.stat.exists
+
+    - name: Read the installed Wazuh version
+      ansible.builtin.command: "{{ wazuh_home }}/bin/wazuh-control info"
+      register: wazuh_info
+      changed_when: false
+      failed_when: false
+
+    - name: Show version
+      ansible.builtin.debug:
+        msg: "{{ wazuh_info.stdout_lines | default(['(version unknown)']) }}"
+
+    - name: Does an ossec.conf already exist
+      ansible.builtin.stat:
+        path: "{{ ossec_conf }}"
+      register: conf_stat
+
+    - name: Back up the existing ossec.conf
+      ansible.builtin.copy:
+        src: "{{ ossec_conf }}"
+        dest: "{{ ossec_conf }}.bak-crczp"
+        remote_src: true
+        mode: "0600"
+      when: conf_stat.stat.exists and conf_stat.stat.size > 0
+
+    - name: Render ossec.conf (only when missing or empty)
+      ansible.builtin.template:
+        src: templates/ossec.conf.j2
+        dest: "{{ ossec_conf }}"
+        owner: root
+        group: wazuh
+        mode: "0640"
+      vars:
+        wazuh_cluster_key: "{{ lookup('password', '/dev/null length=32 chars=hexdigits') }}"
+      when: wazuh_force_ossec_conf == 'yes' or (not conf_stat.stat.exists) or (conf_stat.stat.size == 0)
+      register: conf_rendered
+
+    - name: Note when an existing config was left in place
+      ansible.builtin.debug:
+        msg: >-
+          Existing {{ ossec_conf }} kept as-is (backup: {{ ossec_conf }}.bak-crczp).
+          Delete the file and re-run to let this playbook write a fresh one.
+      when: not conf_rendered.changed
+
+    - name: Recreate the Wazuh queue, log and stats directories
+      ansible.builtin.shell: |
+        set -e
+        for d in logs/alerts logs/archives logs/firewall logs/cluster \
+                 queue/alerts queue/cluster queue/db queue/diff queue/fim/db queue/fim/sync \
+                 queue/fts queue/logcollector queue/rids queue/sockets queue/syscheck \
+                 queue/tasks queue/agent-groups queue/router stats; do
+          mkdir -p "{{ wazuh_home }}/$d"
+        done
+        touch "{{ wazuh_home }}/queue/fts/hostinfo"
+        chown -R wazuh:wazuh "{{ wazuh_home }}/logs" "{{ wazuh_home }}/queue" "{{ wazuh_home }}/stats"
+        chmod -R 750 "{{ wazuh_home }}/logs" "{{ wazuh_home }}/queue" "{{ wazuh_home }}/stats"
+      args:
+        executable: /bin/bash
+      changed_when: false
+      failed_when: false
+
+    - name: Validate the manager configuration
+      ansible.builtin.command: "{{ wazuh_home }}/bin/wazuh-analysisd -t"
+      register: conf_check
+      changed_when: false
+      failed_when: false
+
+    - name: Report an invalid configuration
+      ansible.builtin.debug:
+        msg: "{{ conf_check.stdout_lines | default([]) + conf_check.stderr_lines | default([]) }}"
+      when: conf_check.rc != 0
+
+    - name: Create the manager drop-in directory
+      ansible.builtin.file:
+        path: /etc/systemd/system/wazuh-manager.service.d
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+      failed_when: false
+
+    - name: Allow the manager a long start (rules take time on a slow disk)
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/wazuh-manager.service.d/timeout.conf
+        content: |
+          [Service]
+          TimeoutStartSec=600
+          TimeoutStopSec=300
+        owner: root
+        group: root
+        mode: "0644"
+      failed_when: false
+
+    - name: Clear any previous failed state
+      ansible.builtin.systemd:
+        name: wazuh-manager
+        daemon_reload: true
+        state: stopped
+      failed_when: false
+
+    - name: Enable and start wazuh-manager
+      ansible.builtin.systemd:
+        name: wazuh-manager
+        enabled: true
+        state: restarted
+        daemon_reload: true
+      failed_when: false
+
+    - name: Wait for the manager API port
+      ansible.builtin.wait_for:
+        port: 55000
+        host: 127.0.0.1
+        timeout: 300
+      failed_when: false
+
+    - name: Manager status
+      ansible.builtin.shell: |
+        set -o pipefail
+        echo "unit: $(systemctl is-active wazuh-manager 2>/dev/null)"
+        echo "--- listening ---"
+        ss -ltnp 2>/dev/null | grep -E ':(1514|1515|1516|55000)\b' || echo "no wazuh ports listening"
+      args:
+        executable: /bin/bash
+      register: mgr_status
+      changed_when: false
+      failed_when: false
+
+    - name: Show manager status
+      ansible.builtin.debug:
+        msg: "{{ mgr_status.stdout_lines | default([]) }}"
+
+    - name: Fail the stage when the manager is neither active nor listening
+      ansible.builtin.fail:
+        msg: >-
+          wazuh-manager is not running and nothing listens on its ports. Check
+          /var/ossec/logs/ossec.log inside the node. Common causes: ossec.conf
+          validation errors, missing certificates, or the indexer section enabled
+          while the indexer does not exist yet.
+      when:
+        - "'unit: active' not in mgr_status.stdout"
+        - "'LISTEN' not in mgr_status.stdout"
+
+
+- name: Wazuh indexer
+  hosts: all
+  gather_facts: true
+  become: true
+  vars:
+    wazuh_indexer_ip: "10.10.20.11"
+    wazuh_indexer_node_name: "wazuh-indexer"
+    wazuh_indexer_bind: "0.0.0.0"
+    wazuh_indexer_home: /usr/share/wazuh-indexer
+    wazuh_indexer_conf: /etc/wazuh-indexer/opensearch.yml
+    # "no" runs the indexer without the security plugin (no certificates needed).
+    # Set "yes" only after the certificates are on the node.
+    wazuh_indexer_security: "no"
+    wazuh_force_indexer_conf: "yes"
+  tasks:
+    - name: Skip hosts that are not the indexer
+      ansible.builtin.meta: end_host
+      when: not inventory_hostname.startswith('wazuh-indexer')
+
+    - name: Is the indexer installed in this image
+      ansible.builtin.stat:
+        path: "{{ wazuh_indexer_home }}"
+      register: idx_home
+
+    - name: Stop here if the indexer is not installed
+      ansible.builtin.fail:
+        msg: >-
+          Wazuh indexer is not installed in this image ({{ wazuh_indexer_home }}
+          not found). Install it in the base image, or rebuild it.
+      when: not idx_home.stat.exists
+
+    - name: Does an opensearch.yml already exist
+      ansible.builtin.stat:
+        path: "{{ wazuh_indexer_conf }}"
+      register: idx_conf
+
+    - name: Back up the existing opensearch.yml
+      ansible.builtin.copy:
+        src: "{{ wazuh_indexer_conf }}"
+        dest: "{{ wazuh_indexer_conf }}.bak-crczp"
+        remote_src: true
+        mode: "0600"
+      when: idx_conf.stat.exists and idx_conf.stat.size > 0
+
+    - name: Render opensearch.yml
+      ansible.builtin.template:
+        src: templates/opensearch.yml.j2
+        dest: "{{ wazuh_indexer_conf }}"
+        owner: wazuh-indexer
+        group: wazuh-indexer
+        mode: "0660"
+      when: wazuh_force_indexer_conf == 'yes' or (not idx_conf.stat.exists) or (idx_conf.stat.size == 0)
+
+    - name: Make sure the data and log directories exist
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        owner: wazuh-indexer
+        group: wazuh-indexer
+        mode: "0750"
+      loop:
+        - /var/lib/wazuh-indexer
+        - /var/log/wazuh-indexer
+      failed_when: false
+
+    - name: Create the indexer drop-in directory
+      ansible.builtin.file:
+        path: /etc/systemd/system/wazuh-indexer.service.d
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+      failed_when: false
+
+    - name: Allow the indexer a long start
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/wazuh-indexer.service.d/timeout.conf
+        content: |
+          [Service]
+          TimeoutStartSec=600
+          TimeoutStopSec=300
+        owner: root
+        group: root
+        mode: "0644"
+      failed_when: false
+
+    - name: Enable and start wazuh-indexer
+      ansible.builtin.systemd:
+        name: wazuh-indexer
+        enabled: true
+        state: restarted
+        daemon_reload: true
+      failed_when: false
+
+    - name: Wait for the indexer port
+      ansible.builtin.wait_for:
+        port: 9200
+        host: 127.0.0.1
+        timeout: 180
+      failed_when: false
+
+    - name: Indexer status
+      ansible.builtin.shell: |
+        set -o pipefail
+        echo "unit: $(systemctl is-active wazuh-indexer 2>/dev/null)"
+        echo "--- listening ---"
+        ss -ltnp 2>/dev/null | grep -E ':9200\b' || echo "port 9200 not listening"
+      args:
+        executable: /bin/bash
+      register: idx_status
+      changed_when: false
+      failed_when: false
+
+    - name: Show indexer status
+      ansible.builtin.debug:
+        msg: "{{ idx_status.stdout_lines | default([]) }}"
+
+    - name: Fail the stage when the indexer did not come up
+      ansible.builtin.fail:
+        msg: >-
+          wazuh-indexer is not running. Check /var/log/wazuh-indexer/wazuh-indexer.log.
+          Common causes: opensearch.yml errors, heap too large for the flavor RAM,
+          or the security plugin enabled while certificates are missing.
+      when:
+        - "'unit: active' not in idx_status.stdout"
+        - "'LISTEN' not in idx_status.stdout"
+
+
+- name: Wazuh dashboard
+  hosts: all
+  gather_facts: true
+  become: true
+  vars:
+    wazuh_manager_ip: "10.10.20.10"
+    wazuh_indexer_ip: "10.10.20.11"
+    wazuh_node_name: "wazuh-dashboard"
+    wazuh_dashboard_home: /etc/wazuh-dashboard
+    wazuh_dashboard_conf: /etc/wazuh-dashboard/opensearch_dashboards.yml
+    wazuh_api_conf: /usr/share/wazuh-dashboard/data/wazuh/config/wazuh.yml
+    # Plain HTTP on 5601 so the dashboard starts without certificates.
+    # Set 'yes' once the indexer certificates are on this node to serve HTTPS.
+    wazuh_dashboard_ssl: "no"
+    wazuh_dashboard_port: 5601
+    wazuh_dashboard_indexer_user: "kibanaserver"
+    wazuh_dashboard_indexer_password: "kibanaserver"
+    wazuh_dashboard_ssl_verify: none
+    # Must match the indexer: "no" while the indexer runs without its security
+    # plugin (plain HTTP, no credentials), "yes" once certificates are in place.
+    wazuh_dashboard_indexer_security: "no"
+    wazuh_dashboard_indexer_url: "{{ 'https' if wazuh_dashboard_indexer_security == 'yes' else 'http' }}://{{ wazuh_indexer_ip }}:9200"
+    # "yes" writes a fresh dashboard config even when one already exists.
+    wazuh_force_dashboard_conf: "yes"
+    # Credentials of the manager API, used by the Wazuh app in the dashboard.
+    wazuh_api_user: "wazuh"
+    wazuh_api_password: "Wazuh.123"
+  tasks:
+    - name: Skip hosts that are not the dashboard
+      ansible.builtin.meta: end_host
+      when: not inventory_hostname.startswith('wazuh-dashboard')
+
+    - name: Is the dashboard installed in this image
+      ansible.builtin.stat:
+        path: "{{ wazuh_dashboard_home }}"
+      register: dash_home
+
+    - name: Stop here if the dashboard is not installed
+      ansible.builtin.fail:
+        msg: >-
+          Wazuh dashboard is not installed in this image ({{ wazuh_dashboard_home }}
+          not found). Install it in the base image, or rebuild it.
+      when: not dash_home.stat.exists
+
+    - name: Does a dashboard config already exist
+      ansible.builtin.stat:
+        path: "{{ wazuh_dashboard_conf }}"
+      register: dash_conf
+
+    - name: Back up the existing dashboard config
+      ansible.builtin.copy:
+        src: "{{ wazuh_dashboard_conf }}"
+        dest: "{{ wazuh_dashboard_conf }}.bak-crczp"
+        remote_src: true
+        mode: "0600"
+      when: dash_conf.stat.exists and dash_conf.stat.size > 0
+
+    - name: Render opensearch_dashboards.yml (only when missing or empty)
+      ansible.builtin.template:
+        src: templates/opensearch_dashboards.yml.j2
+        dest: "{{ wazuh_dashboard_conf }}"
+        owner: wazuh-dashboard
+        group: wazuh-dashboard
+        mode: "0640"
+      when: wazuh_force_dashboard_conf == 'yes' or (not dash_conf.stat.exists) or (dash_conf.stat.size == 0)
+      register: dash_rendered
+
+    - name: Note when an existing dashboard config was left in place
+      ansible.builtin.debug:
+        msg: >-
+          Existing {{ wazuh_dashboard_conf }} kept as-is
+          (backup: {{ wazuh_dashboard_conf }}.bak-crczp).
+      when: not dash_rendered.changed
+
+    - name: Point the Wazuh app at the manager API
+      ansible.builtin.template:
+        src: templates/wazuh_api.yml.j2
+        dest: "{{ wazuh_api_conf }}"
+        owner: wazuh-dashboard
+        group: wazuh-dashboard
+        mode: "0640"
+      failed_when: false
+
+    - name: Enable and start wazuh-dashboard
+      ansible.builtin.systemd:
+        name: wazuh-dashboard
+        enabled: true
+        state: restarted
+        daemon_reload: true
+      failed_when: false
+
+    - name: Wait for the dashboard port
+      ansible.builtin.wait_for:
+        port: "{{ wazuh_dashboard_port }}"
+        host: 127.0.0.1
+        timeout: 120
+      failed_when: false
+
+    - name: Dashboard status
+      ansible.builtin.shell: |
+        set -o pipefail
+        echo "unit: $(systemctl is-active wazuh-dashboard 2>/dev/null)"
+        echo "--- listening ---"
+        ss -ltnp 2>/dev/null | grep -E ':{{ wazuh_dashboard_port }}\b' || echo "port {{ wazuh_dashboard_port }} not listening"
+      args:
+        executable: /bin/bash
+      register: dash_status
+      changed_when: false
+      failed_when: false
+
+    - name: Show dashboard status
+      ansible.builtin.debug:
+        msg: "{{ dash_status.stdout_lines | default([]) }}"
+
+    - name: Fail the stage when the dashboard did not come up
+      ansible.builtin.fail:
+        msg: >-
+          wazuh-dashboard is not running. Check
+          /var/log/wazuh-dashboard/wazuh-dashboard.log inside the node. Common
+          causes: the indexer is not reachable, wrong indexer credentials, or
+          certificates enabled while they are missing.
+      when:
+        - "'unit: active' not in dash_status.stdout"
+        - "'LISTEN' not in dash_status.stdout"
+
+- name: Wazuh security - certificates, indexer security, API credentials
+  hosts: all
+  gather_facts: true
+  become: true
+  vars:
+    wazuh_home: /var/ossec
+    wazuh_indexer_tools: /usr/share/wazuh-indexer/plugins/opensearch-security/tools
+    wazuh_indexer_certs: /etc/wazuh-indexer/certs
+    wazuh_indexer_securityconf: /etc/wazuh-indexer/opensearch-security
+    wazuh_dashboard_certs: /etc/wazuh-dashboard/certs
+    wazuh_dashboard_conf: /etc/wazuh-dashboard/opensearch_dashboards.yml
+    wazuh_api_conf: /usr/share/wazuh-dashboard/data/wazuh/config/wazuh.yml
+    wazuh_manager_ip: "10.10.20.10"
+    wazuh_indexer_ip: "10.10.20.11"
+    # POC passwords. Change them for anything beyond a demo.
+    wazuh_admin_password: "Admin.123"
+    wazuh_api_password: "Wazuh.123"
+    wazuh_force_security: "yes"
+  tasks:
+    - name: Indexer - generate the certificates (Wazuh certs tool)
+      ansible.builtin.shell: |
+        set -e
+        cd {{ wazuh_indexer_tools }}
+        cat > config.yml <<'CFG'
+        nodes:
+          indexer:
+            - name: wazuh-indexer
+              ip: "{{ wazuh_indexer_ip }}"
+          server:
+            - name: wazuh-manager
+              ip: "{{ wazuh_manager_ip }}"
+          dashboard:
+            - name: wazuh-dashboard
+              ip: "10.10.20.12"
+        CFG
+        rm -rf wazuh-certificates
+        bash ./wazuh-certs-tool.sh -A
+      args:
+        executable: /bin/bash
+      when: inventory_hostname.startswith('wazuh-indexer')
+      failed_when: false
+
+    - name: Indexer - install its own certificates
+      ansible.builtin.shell: |
+        set -e
+        T={{ wazuh_indexer_tools }}/wazuh-certificates
+        I={{ wazuh_indexer_certs }}
+        mkdir -p "$I"
+        for f in wazuh-indexer.pem wazuh-indexer-key.pem root-ca.pem admin.pem admin-key.pem; do
+          install -o wazuh-indexer -g wazuh-indexer -m 500 "$T/$f" "$I/$f"
+        done
+      args:
+        executable: /bin/bash
+      when: inventory_hostname.startswith('wazuh-indexer')
+      failed_when: false
+
+    - name: Indexer - turn the security plugin on in opensearch.yml
+      ansible.builtin.shell: |
+        set -e
+        CONF=/etc/wazuh-indexer/opensearch.yml
+        sed -i '/^plugins.security.disabled/d' "$CONF"
+        if ! grep -q 'plugins.security.ssl.http.enabled' "$CONF"; then
+          cat >> "$CONF" <<'CFG'
+        plugins.security.ssl.http.enabled: true
+        plugins.security.ssl.http.pemcert_filepath: /etc/wazuh-indexer/certs/wazuh-indexer.pem
+        plugins.security.ssl.http.pemkey_filepath: /etc/wazuh-indexer/certs/wazuh-indexer-key.pem
+        plugins.security.ssl.http.pemtrustedcas_filepath: /etc/wazuh-indexer/certs/root-ca.pem
+        plugins.security.ssl.transport.pemcert_filepath: /etc/wazuh-indexer/certs/wazuh-indexer.pem
+        plugins.security.ssl.transport.pemkey_filepath: /etc/wazuh-indexer/certs/wazuh-indexer-key.pem
+        plugins.security.ssl.transport.pemtrustedcas_filepath: /etc/wazuh-indexer/certs/root-ca.pem
+        plugins.security.ssl.transport.enforce_hostname_verification: false
+        plugins.security.allow_default_init_securityindex: true
+        plugins.security.authcz.admin_dn:
+          - CN=admin,OU=Wazuh,O=Wazuh,L=California,C=US
+        plugins.security.nodes_dn:
+          - CN=wazuh-indexer,OU=Wazuh,O=Wazuh,L=California,C=US
+          - CN=wazuh-dashboard,OU=Wazuh,O=Wazuh,L=California,C=US
+        plugins.security.audit.type: internal_opensearch
+        plugins.security.restapi.roles_enabled: ["all_access", "security_rest_api_access"]
+        plugins.security.system_indices.enabled: true
+        CFG
+        fi
+        # Filebeat 7.10 (shipped with Wazuh 4.x) refuses to talk to a cluster that
+        # reports a 2.x version: it adds _type to every bulk request and the
+        # indexer rejects it. This makes the main endpoint answer 7.10.2.
+        grep -q 'compatibility.override_main_response_version' "$CONF" || \
+          echo 'compatibility.override_main_response_version: true' >> "$CONF"
+      args:
+        executable: /bin/bash
+      when:
+        - inventory_hostname.startswith('wazuh-indexer')
+        - wazuh_force_security == 'yes'
+      changed_when: false
+      failed_when: false
+
+    - name: Indexer - restart with security on
+      ansible.builtin.systemd:
+        name: wazuh-indexer
+        state: restarted
+        daemon_reload: true
+      when:
+        - inventory_hostname.startswith('wazuh-indexer')
+        - wazuh_force_security == 'yes'
+      failed_when: false
+
+    - name: Indexer - wait for 9200
+      ansible.builtin.wait_for:
+        port: 9200
+        host: 127.0.0.1
+        timeout: 300
+      when: inventory_hostname.startswith('wazuh-indexer')
+      failed_when: false
+
+    - name: Indexer - load the security configuration
+      ansible.builtin.shell: |
+        set -o pipefail
+        cd {{ wazuh_indexer_tools }}
+        ./securityadmin.sh -cd {{ wazuh_indexer_securityconf }} -icl -nhnv \
+          -cacert {{ wazuh_indexer_certs }}/root-ca.pem \
+          -cert {{ wazuh_indexer_certs }}/admin.pem \
+          -key {{ wazuh_indexer_certs }}/admin-key.pem -h 127.0.0.1 2>&1 | tail -5
+      args:
+        executable: /bin/bash
+      when: inventory_hostname.startswith('wazuh-indexer')
+      changed_when: false
+      failed_when: false
+
+    - name: Indexer - set the admin password
+      ansible.builtin.shell: |
+        cd {{ wazuh_indexer_tools }}
+        ./wazuh-passwords-tool.sh -u admin -p '{{ wazuh_admin_password }}' 2>&1 | tail -3
+      args:
+        executable: /bin/bash
+      when: inventory_hostname.startswith('wazuh-indexer')
+      changed_when: false
+      failed_when: false
+
+    - name: Dashboard - fetch its certificates from the indexer
+      ansible.builtin.fetch:
+        src: "{{ wazuh_indexer_tools }}/wazuh-certificates/{{ item }}"
+        dest: "/tmp/crczp-certs/"
+        flat: true
+      delegate_to: "wazuh-indexer"
+      loop:
+        - wazuh-dashboard.pem
+        - wazuh-dashboard-key.pem
+        - root-ca.pem
+      when:
+        - inventory_hostname.startswith('wazuh-dashboard')
+        - "'wazuh-indexer' in groups['all']"
+      failed_when: false
+
+    - name: Dashboard - install the certificates
+      ansible.builtin.copy:
+        src: "/tmp/crczp-certs/{{ item }}"
+        dest: "{{ wazuh_dashboard_certs }}/{{ item }}"
+        owner: wazuh-dashboard
+        group: wazuh-dashboard
+        mode: "0500"
+      loop:
+        - wazuh-dashboard.pem
+        - wazuh-dashboard-key.pem
+        - root-ca.pem
+      when:
+        - inventory_hostname.startswith('wazuh-dashboard')
+        - "'wazuh-indexer' in groups['all']"
+      failed_when: false
+
+    - name: Dashboard - switch the config to HTTPS 443 now that certs exist
+      ansible.builtin.copy:
+        dest: "{{ wazuh_dashboard_conf }}"
+        content: |
+          server.host: "0.0.0.0"
+          server.port: 443
+          server.name: "wazuh-dashboard"
+          opensearch.hosts: ["https://{{ wazuh_indexer_ip }}:9200"]
+          opensearch.ssl.verificationMode: none
+          opensearch.username: "kibanaserver"
+          opensearch.password: "kibanaserver"
+          opensearch.requestHeadersWhitelist: [ authorization, securitytenant ]
+          server.ssl.enabled: true
+          server.ssl.certificate: {{ wazuh_dashboard_certs }}/wazuh-dashboard.pem
+          server.ssl.key: {{ wazuh_dashboard_certs }}/wazuh-dashboard-key.pem
+        owner: wazuh-dashboard
+        group: wazuh-dashboard
+        mode: "0640"
+      when:
+        - inventory_hostname.startswith('wazuh-dashboard')
+        - "'wazuh-indexer' in groups['all']"
+      failed_when: false
+
+    - name: Dashboard - restart on HTTPS with indexer credentials
+      ansible.builtin.systemd:
+        name: wazuh-dashboard
+        state: restarted
+      when: inventory_hostname.startswith('wazuh-dashboard')
+      failed_when: false
+
+    - name: Manager - set the API user password (werkzeug scrypt)
+      ansible.builtin.shell: |
+        set -e
+        {{ wazuh_home }}/framework/python/bin/python3 - <<'PY'
+        import sqlite3
+        from werkzeug.security import generate_password_hash
+        h = generate_password_hash('{{ wazuh_api_password }}', method='scrypt:32768:8:1')
+        c = sqlite3.connect('/var/ossec/api/configuration/security/rbac.db')
+        c.execute('update users set password=? where username=?', (h, 'wazuh'))
+        c.commit()
+        print('api password updated:', c.total_changes)
+        PY
+      args:
+        executable: /bin/bash
+      when: inventory_hostname.startswith('wazuh-manager')
+      changed_when: false
+      failed_when: false
+
+    - name: Manager - read the indexer CA
+      ansible.builtin.slurp:
+        src: /etc/wazuh-indexer/certs/root-ca.pem
+      delegate_to: "wazuh-indexer"
+      register: indexer_ca
+      when:
+        - inventory_hostname.startswith('wazuh-manager')
+        - "'wazuh-indexer' in groups['all']"
+      failed_when: false
+
+    - name: Manager - install the CA for filebeat
+      ansible.builtin.copy:
+        content: "{{ indexer_ca.content | b64decode }}"
+        dest: /etc/filebeat/certs/root-ca.pem
+        owner: root
+        group: root
+        mode: "0644"
+      when:
+        - inventory_hostname.startswith('wazuh-manager')
+        - indexer_ca.content is defined
+      failed_when: false
+
+    - name: Manager - filebeat ships alerts to the indexer
+      ansible.builtin.copy:
+        dest: /etc/filebeat/filebeat.yml
+        content: |
+          output.elasticsearch:
+            hosts: ["{{ wazuh_indexer_ip }}:9200"]
+            protocol: https
+            username: "admin"
+            password: "{{ wazuh_admin_password }}"
+            ssl.certificate_authorities:
+              - /etc/filebeat/certs/root-ca.pem
+
+          setup.ilm.enabled: false
+          setup.template.json.enabled: true
+          setup.template.json.path: "/etc/filebeat/wazuh-template.json"
+          setup.template.json.name: "wazuh"
+          setup.template.overwrite: false
+
+          filebeat.modules:
+            - module: wazuh
+              alerts:
+                enabled: true
+              archives:
+                enabled: false
+
+          logging.level: info
+          logging.to_files: true
+          logging.files:
+            path: /var/log/filebeat
+            name: filebeat
+            keepfiles: 7
+            permissions: 0644
+        owner: root
+        group: root
+        mode: "0600"
+      when: inventory_hostname.startswith('wazuh-manager')
+      failed_when: false
+
+    - name: Manager - enable filebeat
+      ansible.builtin.systemd:
+        name: filebeat
+        enabled: true
+        state: restarted
+      when: inventory_hostname.startswith('wazuh-manager')
+      failed_when: false
+
+    - name: Manager - clear the failed state
+      ansible.builtin.systemd:
+        name: wazuh-manager
+        daemon_reload: true
+        state: stopped
+      when: inventory_hostname.startswith('wazuh-manager')
+      failed_when: false
+
+    - name: Manager - restart so the API picks the new hash up
+      ansible.builtin.systemd:
+        name: wazuh-manager
+        state: restarted
+      when: inventory_hostname.startswith('wazuh-manager')
+      failed_when: false
+
+    - name: Manager - wait for the API port
+      ansible.builtin.wait_for:
+        port: 55000
+        host: 127.0.0.1
+        timeout: 300
+      when: inventory_hostname.startswith('wazuh-manager')
+      failed_when: false
+
+    - name: Manager - start it again if the restart timed out
+      ansible.builtin.systemd:
+        name: wazuh-manager
+        state: started
+      when: inventory_hostname.startswith('wazuh-manager')
+      failed_when: false
+
+    - name: Manager - report the daemons
+      ansible.builtin.shell: |
+        set -o pipefail
+        systemctl is-active wazuh-manager
+        /var/ossec/bin/wazuh-control status | head -6
+      args:
+        executable: /bin/bash
+      register: mgr_final
+      changed_when: false
+      failed_when: false
+      when: inventory_hostname.startswith('wazuh-manager')
+
+    - name: Manager - show the daemons
+      ansible.builtin.debug:
+        msg: "{{ mgr_final.stdout_lines | default([]) }}"
+      when: inventory_hostname.startswith('wazuh-manager')

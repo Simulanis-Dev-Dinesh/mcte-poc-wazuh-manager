@@ -1,0 +1,51 @@
+# Agent sandbox: Linux VMs with the Wazuh agent baked in, enrolling to the
+# Azure manager at 135.235.138.19. No manager inside the sandbox - the agents
+# reach the Azure one over the internet through the edge router.
+#
+# To run more agents, copy a host block, its net_mapping and its group.
+name: mcte-wazuh-agents
+hosts:
+  - name: agent-1
+    base_box:
+      image: wazuh-agent-ubuntu
+      mgmt_user: ubuntu
+    flavor: standard.small
+  - name: agent-2
+    base_box:
+      image: wazuh-agent-ubuntu
+      mgmt_user: ubuntu
+    flavor: standard.small
+  - name: agent-3
+    base_box:
+      image: wazuh-agent-ubuntu
+      mgmt_user: ubuntu
+    flavor: standard.small
+routers:
+  - name: edge
+    base_box:
+      image: debian-12-x86_64
+      mgmt_user: debian
+    flavor: standard.small
+wan:
+  name: wan
+  cidr: 100.64.0.0/24
+networks:
+  - name: lan
+    cidr: 10.10.20.0/24
+net_mappings:
+  - host: agent-1
+    network: lan
+    ip: 10.10.20.21
+  - host: agent-2
+    network: lan
+    ip: 10.10.20.22
+  - host: agent-3
+    network: lan
+    ip: 10.10.20.23
+router_mappings:
+  - router: edge
+    network: lan
+    ip: 10.10.20.1
+groups:
+  - name: agents
+    nodes: [agent-1, agent-2, agent-3]
